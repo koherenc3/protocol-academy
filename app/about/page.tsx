@@ -4,7 +4,7 @@ import { SITE } from "@/lib/site";
 export const metadata: Metadata = {
   title: "About this repo",
   description:
-    "This site is the payload, not the point. I built it to prove out an autonomous, gated agentic software engineering pipeline: an author agent and an adversarial reviewer agent shipping reviewed, production-deployed software from a plain-language GitHub issue.",
+    "This site is the payload, not the point. I built it to prove out an autonomous, gated agentic software engineering pipeline: I drive an author agent and an adversarial reviewer agent to ship reviewed, production-deployed software from a plain-language GitHub issue.",
 };
 
 const docsUrl = (path: string) => `${SITE.repoUrl}/blob/main/${path}`;
@@ -28,9 +28,9 @@ export default function AboutPage() {
           Everything you&apos;ve clicked through so far, the OAuth flows, the
           JWT decoders, the sequence diagrams, is real, working educational
           content. But that&apos;s not why I built this. I built it to
-          answer a harder question: can a coding agent push real, reviewed
-          work into production, safely and repeatably, with a human
-          approving the result instead of typing it?
+          answer a harder question: can I put a coding agent inside a real
+          engineering pipeline - gates, reviews, CI, and all - and have it
+          ship production work safely and repeatably?
         </p>
       </section>
 
@@ -52,8 +52,9 @@ export default function AboutPage() {
             flow, and opens a pull request. An independent, adversarial
             reviewer agent fact-checks that PR against the primary spec
             before I see it. CI, the reviewer, and a Vercel preview all run
-            in parallel. I read the review, click through the preview, and
-            merge or don&apos;t. That&apos;s the whole loop.
+            in parallel. I check the agent&apos;s work against the reviewer&apos;s
+            findings, walk the preview, and make the merge call.
+            That&apos;s the whole loop.
           </p>
         </section>
 
