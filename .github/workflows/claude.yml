@@ -64,4 +64,4 @@ jobs:
           # Claude can research the spec itself from a brief plain-language request.
           claude_args: >
             --allowedTools Edit,Write,Read,Glob,Grep,Bash,WebFetch
-            --max-turns 40
+            --max-turns 15
