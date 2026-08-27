@@ -1,0 +1,127 @@
+## What problem does this solve?
+
+Redis 2.0 through 5.x spoke a single wire protocol, **RESP2**, and it was
+deliberately minimal: five types (simple string, error, integer, bulk string,
+array) and nothing else. That minimalism pushed work onto client libraries.
+`HGETALL` returned a *flat array* — `field1, value1, field2, value2, …` — so
+every client needed per-command knowledge to turn it back into a hash. There was
+no boolean, no floating-point type, and null was expressed two different ways
+(`$-1\r\n` for a bulk string, `*-1\r\n` for an array) purely for historical
+reasons.
+
+**RESP3** (Redis 6.0) fixes this by adding semantic types, so replies describe
+their own shape. But a protocol change cannot break the installed base of
+clients. The answer is negotiation: **a connection starts in RESP2 and the client
+opts in with `HELLO 3`**. A RESP2-only client that never sends `HELLO` is never
+affected, and a RESP3 client discovers on its first command whether the server
+can oblige.
+
+The `HELLO` command does double duty. Because it replies with server metadata
+anyway, and because its `AUTH` clause can authenticate the connection in the same
+round trip, it is the natural single command to open a connection with — the
+RESP spec recommends exactly that, and notes client authors may prefer it over
+the traditional `PING`.
+
+## Walking the flow
+
+At **TCP connect :6379** nothing is negotiated. RESP is technically not
+TCP-specific, but in Redis it is used exclusively over stream-oriented
+connections, and the connection simply *starts* in RESP2 mode. This default is
+the whole compatibility story: existing clients need no changes.
+
+At **HELLO 3** the client sends its first command. Note the framing — a command
+is always a RESP **array of bulk strings**, so `HELLO 3` goes out as
+`*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n`. The `3` travels as the ASCII bulk string
+`"3"`, not as an integer type; request arrays only ever contain bulk strings.
+Length prefixes (`$5`) are what make RESP binary-safe and cheap to parse: the
+reader never scans for delimiters or unescapes anything.
+
+At **%7 map reply (now RESP3)** the server answers, and this reply is itself the
+first RESP3-typed data on the connection — `%` is the map type, which RESP2 does
+not have. Three fields are mandatory for every RESP3 implementation:
+
+- **`server`** — software name: `"redis"`, or another name for non-Redis RESP3
+  servers.
+- **`version`** — the server's version string.
+- **`proto`** — the protocol version in effect for this connection.
+
+Redis also emits `id` (the connection ID, as used by `CLIENT ID` and by the
+`REDIRECT` option of `CLIENT TRACKING`), `mode` (`standalone` / `sentinel` /
+`cluster`), `role` (`master` / `replica`), and `modules`. The one to actually
+assert on is **`proto`**: `:3` is the confirmation that the upgrade took effect.
+
+At **Connection is now RESP3** the important word is *connection*. The negotiated
+version is per-connection state on both sides — it is not a server setting, and
+other clients remain on RESP2. From here the parser must accept ten more type
+bytes: `_` null, `#` boolean, `,` double, `(` big number, `!` bulk error, `=`
+verbatim string, `%` map, `|` attribute, `~` set, and `>` push.
+
+Two of those deserve attention. **Attributes** (`|`) look exactly like a map but
+are *not* part of the reply — they are auxiliary metadata about the value that
+follows, and a client must read them, set them aside, and continue reading the
+real reply. **Pushes** (`>`) are the exception to the request-response model
+entirely.
+
+Turn on **Show a RESP3 push message** to see why that matters. After
+**CLIENT TRACKING on**, the **`> invalidate` (unsolicited)** step arrives with no
+command outstanding: another connection wrote a key this client had read, and the
+server volunteered the news. Under RESP3 those invalidation messages travel as
+push messages on the *same* connection. RESP2 cannot express this — it "lacks the
+ability to multiplex different kind of information in the same connection" — so a
+RESP2 client must open a second connection, `SUBSCRIBE __redis__:invalidate` on
+it, and point its data connection at it with
+`CLIENT TRACKING on REDIRECT <client-id>`.
+
+Turn on **Authenticate inside HELLO** to collapse `AUTH` and the upgrade into one
+command, and **Server predates HELLO** to watch the handshake fail safely.
+
+## Why the handshake fails soft
+
+Every failure mode leaves the connection usable in RESP2:
+
+- **No `HELLO` command at all** (server older than 6.0) — `-ERR unknown command
+  'HELLO'`. The spec presents this as the intended way for a client to detect a
+  RESP2-only server; it can then proceed in RESP2.
+- **Version too high** (e.g. `HELLO 4`) — `-NOPROTO sorry, this protocol version
+  is not supported.` The client may retry with a lower version.
+- **Bad credentials in the `AUTH` clause** — the command returns an error,
+  performs no action, and the connection *remains in RESP2 mode*.
+
+So a well-written client can send `HELLO 3` optimistically as its first command
+and downgrade on error. Nothing needs tearing down, because a failed `HELLO`
+changes no state.
+
+## Security notes
+
+- **RESP provides no confidentiality or integrity of its own.** The password in
+  `HELLO 3 AUTH default …` crosses the wire in cleartext unless the socket is
+  wrapped in TLS. Treat `AUTH`-in-`HELLO` as a round-trip optimization, never as
+  a security control.
+- **`HELLO` is deliberately callable before authentication** (it carries the
+  `no_auth` command flag), so it is reachable on an unauthenticated connection.
+  Its reply discloses the server version, mode, role, and loaded modules — worth
+  knowing when deciding what to expose to untrusted networks. Redis's own
+  defences here are network-level: bind addresses and protected mode, which
+  terminates non-loopback connections with a `-DENIED` reply.
+- **Prefer the `AUTH` clause of `HELLO` over a separate `AUTH` command** on new
+  connections. It is one fewer round trip per pooled connection and removes the
+  window in which a connection is open but unauthenticated.
+- **A failed `AUTH` inside `HELLO` still leaves you connected**, just
+  unauthenticated and on RESP2. Check the reply — do not infer success from the
+  absence of a disconnect.
+- **Validate `proto` rather than assuming it.** A client that switches its parser
+  to RESP3 without confirming `proto == 3` will misparse every subsequent reply.
+  This is a correctness trap more than a security one, but it fails in the
+  confusing direction.
+- **Single-connection invalidation removes a real race.** With the two-connection
+  RESP2 model, an invalidation can arrive *before* the slower reply it should have
+  invalidated, leaving a stale entry cached. Because RESP3 delivers both on one
+  connection, ordering is always known and the race cannot occur.
+
+## Further reading
+
+- [Redis serialization protocol (RESP) specification](https://redis.io/docs/latest/develop/reference/protocol-spec/)
+- [RESP specification — Client handshake](https://redis.io/docs/latest/develop/reference/protocol-spec/#client-handshake)
+- [`HELLO` command reference](https://redis.io/docs/latest/commands/hello/)
+- [RESP3 specification (`redis/redis-specifications`)](https://github.com/redis/redis-specifications/blob/master/protocol/RESP3.md)
+- [Client-side caching reference — RESP3 invalidation via push messages](https://redis.io/docs/latest/develop/reference/client-side-caching/)
